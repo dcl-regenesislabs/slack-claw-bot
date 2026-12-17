@@ -15,19 +15,28 @@ Before doing anything, decide what the user actually wants. The same PR can warr
 
 If the user's intent is ambiguous, default to a full review. They invoked a PR-review skill — assume they want the review, not just a description.
 
+## A full review is a code review
+
+In full-review mode the job is to read the diff and the code around it and say what is wrong with it. The verdict comes from code findings only.
+
+Do not check, report or hold a verdict on: CI state (passing, failing, pending, missing builds), branch freshness or mergeability, labels, who approved or reviewed, or the shape of the description and test plan. Those have other owners, and a review that leads with them hides the code findings. The exceptions: the user asked for a status check (see Triage), or the repo's own `REVIEW.md` asks for one of them.
+
+Workflow, script and build files that are *in the diff* are code — review what they can reach and run. Whether a run is green is not a finding.
+
+The PR description is read as a claim about the code (Step 2), not graded as a document.
+
 ## Step 1 — Gather context
 
 ```bash
-# Core PR data — title, body, state, files, CI rollup
-gh pr view {number} -R {owner}/{repo} --json title,body,state,headRefName,baseRefName,headRepository,files,reviews,comments,statusCheckRollup,additions,deletions
+# Core PR data — title, body, state, files, and the head commit you are about to review
+gh pr view {number} -R {owner}/{repo} --json title,body,state,headRefName,headRefOid,baseRefName,headRepository,files,reviews,comments,additions,deletions
 
 # Diff — use --stat first to size it before fetching the full diff
 gh pr diff {number} -R {owner}/{repo} --stat
 gh pr diff {number} -R {owner}/{repo}
-
-# CI checks (more detail than statusCheckRollup)
-gh pr checks {number} -R {owner}/{repo}
 ```
+
+Note `headRefOid`: a review covers that commit and nothing pushed after it. Fetch CI checks (`gh pr checks`, `statusCheckRollup`) only for a status check or a summary, not for a full review.
 
 **Repo-specific review guidelines** — fetch the *base* repo's own `CLAUDE.md` and `REVIEW.md` (if present) as review context. `REVIEW.md` instructions take precedence over the generic checklist below (it knows what matters in this codebase; you don't); `CLAUDE.md` tells you the repo's conventions so you don't flag intentional patterns.
 
@@ -53,6 +62,7 @@ gh api repos/{owner}/{repo}/issues/{number}/comments \
 If a reviewer has already flagged what you were going to flag, don't repeat it — either acknowledge it ("agreed with @alice on the null check") or focus on what they missed.
 
 **When to clone the repo to `/tmp/`** — only when the diff alone won't tell you what you need. Cloning is worth it for:
+- Any diff that handles untrusted input (see Step 3): the sink is usually in a callee the diff does not show
 - Tracing call sites of a changed function (does the caller handle the new error?)
 - Reading types/schemas referenced but not changed (does the new code match them?)
 - Checking for missing test files (the diff won't show files that *should* exist but don't)
@@ -61,7 +71,7 @@ For a 50-line diff in a self-contained file, just read the diff. Don't clone ref
 
 ## Step 2 — Read the code
 
-**Mindset — hostile skeptic.** Default to assuming the PR is broken until the diff proves otherwise. Every claim in the PR description/title ("fixes X", "no behavior change", "tested on Y") must be checked against the actual diff — don't take author-reported claims at face value. If a claim can't be verified from the diff/CI/available context, say so explicitly by labeling it "unverified" rather than silently dropping it or assuming it's true.
+**Mindset — hostile skeptic.** Default to assuming the PR is broken until the diff proves otherwise. Every claim in the PR description/title ("fixes X", "no behavior change", "tested on Y") must be checked against the actual diff — don't take author-reported claims at face value. If a claim can't be verified from the diff and the code around it, say so explicitly by labeling it "unverified" rather than silently dropping it or assuming it's true.
 
 This mindset does not override the severity tiers below — still report real P2s (missing test coverage, non-critical edge cases). "Don't pad with praise or nitpicks" means skip style/naming bikeshedding and empty compliments, not legitimate low-severity findings.
 
@@ -77,6 +87,10 @@ Cross-reference whatever `REVIEW.md` said. Then apply the generic checklist — 
 
 For each issue, anchor to a specific file:line and propose a fix. "This might break" is useless feedback; "Line 42 dereferences `user.id` but `user` can be null when the cache misses — add `if (!user) return null` above" is actionable.
 
+**Depth follows risk, not size.** A ten-line change to how a file is named, a path is built, something is loaded or a callback is accepted gets a full trace (Step 3) even when the rest of the review is one line. Small diffs in that code are the ones that look like plumbing and ship holes.
+
+**Release and sync PRs are code.** A release candidate or a merge-back is the last read before the code ships. Commits that reached the development branch through their own PR need no second line-by-line pass; every other commit in the range — a hotfix made directly on the release branch, a cherry-pick that needed changes, a conflict resolution — has been reviewed nowhere and gets a full review (`git cherry -v origin/<development branch> <head>` marks them with `+`).
+
 **Large diffs** (>500 changed lines): a thorough line-by-line read is unrealistic. Be honest in the Slack response — say you reviewed N high-risk areas (e.g., the new auth code, the migration, the public API changes) and skimmed the rest. Better that the user knows what you skipped than that you fake confidence.
 
 ### Severity classification
@@ -85,7 +99,7 @@ Classify every finding — the level drives the verdict in Step 4. Prefix each f
 
 | Level | Description | Examples |
 |-------|-------------|----------|
-| **P0 — Blocker** | Will cause data loss, security breach, crash, or broken build | SQL injection, secrets committed, unhandled null dereference in hot path, broken CI |
+| **P0 — Blocker** | Will cause data loss, security breach, crash, or broken build | SQL injection, secrets committed, untrusted input reaching a file path or a code-loading call, unhandled null dereference in hot path |
 | **P1 — Major** | Real correctness or reliability bug; should be fixed before merge | Logic error affecting real users, swallowed error causing silent failures, breaking API change without migration |
 | **P2 — Minor** | Low-impact improvement; worth noting but not blocking | Naming, docs, minor style affecting readability, non-critical missing test |
 
@@ -109,7 +123,7 @@ Use the `repos` skill to know which repos are worth checking. For HTTP endpoints
 
 ## Step 3 — Security review
 
-Always apply the `security-review` skill as part of every full PR review — work through its checklist and fold its findings (with severities) into the review. If nothing turns up, state "No security issues found" explicitly.
+Always apply the `security-review` skill as part of every full PR review — start from its trust-boundary step, then its checklist, and fold the findings (with severities) into the review. Say what you traced: which untrusted values the diff handles and where they end, or that the diff handles none. A bare "No security issues found" tells the reader nothing and is not an acceptable outcome.
 
 ## Step 4 — Post on GitHub (full reviews only)
 
@@ -119,6 +133,8 @@ The verdict is deterministic, driven by the severities from Step 2:
 |----------|--------|
 | Any P0 or P1 | **Request changes** — block merge until resolved |
 | Only P2, or none | **Approve** — safe to merge |
+
+Start the review body with the head commit you read (`Reviewed at <short sha>`).
 
 Never leave a comment-only review when a clear approval decision can be made. `--comment` is only for summary-adjacent feedback the user explicitly asked to post without a verdict, or when you're not the right approver.
 
@@ -159,7 +175,9 @@ When you know the exact fix, prefer a GitHub ```suggestion``` block in the comme
 - No condescension. Assume the author had reasons; if you don't see them, ask instead of declaring.
 - "Consider…" / "Could we…" for genuine suggestions; flat statements for bugs and security issues.
 
-**Don't double-post**: if you already submitted a review on this PR, don't submit another one with overlapping comments unless the user explicitly asks for a re-review.
+**Don't double-post**: if you already submitted a review on this PR at the current head, don't submit another one with overlapping comments unless the user explicitly asks for a re-review.
+
+**New commits are new code.** If the head moved since your last review, your earlier verdict does not cover what was pushed. On a re-review, read `gh api repos/{owner}/{repo}/compare/{reviewed_sha}...{head_sha}` as code first, then report the status of the earlier findings.
 
 ## Step 5 — Report back to Slack
 
@@ -169,9 +187,10 @@ Structure:
 
 1. **Verdict** — approved / changes requested / comments only / no GitHub action (for summary mode).
 2. **Key findings** — top 3–5 issues, severity-ranked. Skip noise.
-3. **CI status** — passing / failing / pending. Mention specific failed checks.
-4. **Notes** — if you followed `REVIEW.md`, mention it. If the diff was too large for a full read, say so.
-5. **Link** — PR URL.
+3. **Notes** — if you followed `REVIEW.md`, mention it. If the diff was too large for a full read, say so.
+4. **Link** — PR URL.
+
+No CI or approval status in a full-review report — only when the user asked for a status check.
 
 Keep it scannable. The user is in Slack, not GitHub — they want the headline, not a transcript.
 
